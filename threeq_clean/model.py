@@ -41,6 +41,7 @@ HookReturn = Union[
     Sequence[torch.Tensor | None],
 ]
 AntiCollapseHook = Callable[[list[torch.Tensor], list[torch.Tensor]], HookReturn]
+LateralDynamicsHook = Callable[..., torch.Tensor]
 
 
 @dataclass
@@ -130,6 +131,7 @@ class ThreeQNetwork(nn.Module):
         scale_error_by_gamma: bool = False,
         weight_decay: float = 0.0,
         reg_fn: AntiCollapseHook | None = None,
+        dynamics_fn: LateralDynamicsHook | None = None,
         reg_lr: float | None = None,
         reg_apply_to_fb: bool = False,
         gate_reg_signal: bool = False,
@@ -191,6 +193,7 @@ class ThreeQNetwork(nn.Module):
         self.weight_decay = float(weight_decay)
 
         self.reg_fn = reg_fn
+        self.dynamics_fn = dynamics_fn
         self.reg_lr = None if reg_lr is None else float(reg_lr)
         self.reg_apply_to_fb = bool(reg_apply_to_fb)
         self.gate_reg_signal = bool(gate_reg_signal)
@@ -239,6 +242,7 @@ class ThreeQNetwork(nn.Module):
         config: ThreeQConfig,
         *,
         reg_fn: AntiCollapseHook | None = None,
+        dynamics_fn: LateralDynamicsHook | None = None,
         device: str | torch.device = "cpu",
         seed: int | None = None,
     ) -> "ThreeQNetwork":
@@ -268,6 +272,7 @@ class ThreeQNetwork(nn.Module):
             scale_error_by_gamma=config.scale_error_by_gamma,
             weight_decay=config.weight_decay,
             reg_fn=reg_fn,
+            dynamics_fn=dynamics_fn,
             reg_lr=config.reg_lr,
             reg_apply_to_fb=config.reg_apply_to_fb,
             gate_reg_signal=config.gate_reg_signal,
@@ -386,24 +391,35 @@ class ThreeQNetwork(nn.Module):
         *,
         vf: torch.Tensor,
         vb: torch.Tensor | None,
+        clamp_output: bool = False,
     ) -> None:
         is_output = layer_idx == self.num_layers - 1
         act = self.output_act if is_output else self.hidden_act
+
+        lateral_drive = None
+        if (not is_output) and self.dynamics_fn is not None:
+            lateral_drive = self.dynamics_fn(
+                layer_idx, self.xs[layer_idx], clamp_output=clamp_output
+            )
 
         if self.update_u_with == "mean":
             if is_output or vb is None:
                 new_u = vf
             else:
                 new_u = (self.gamma_f * vf + self.gamma_b * vb) / (self.gamma_f + self.gamma_b)
+                if lateral_drive is not None:
+                    new_u = new_u + lateral_drive
         else:
             # Official PDM incremental local dynamics:
-            #   hidden: grad = -(gamma_f*(x - vf) + gamma_b*(x - vb))
+            #   hidden: grad = -(gamma_f*(x - vf) + gamma_b*(x - vb)) + lateral_drive
             #   output: grad = -gamma_f*(x - vf)
             x_cur = self.xs[layer_idx]
             if is_output or vb is None:
                 grad = -self.gamma_f * (x_cur - vf)
             else:
                 grad = -(self.gamma_f * (x_cur - vf) + self.gamma_b * (x_cur - vb))
+                if lateral_drive is not None:
+                    grad = grad + lateral_drive
             new_u = x_cur + step_lr * grad
 
         self.us[layer_idx] = new_u
@@ -428,25 +444,47 @@ class ThreeQNetwork(nn.Module):
             self.update_predictions()
             return
 
+        # Boundary projections from clamped endpoints are invariant across relaxation steps.
+        vf1_cached = self.forward_layers[0](self.xs[0])
+        vb_last_cached = (
+            self.backward_layers[-1](self.xs[-1]) if clamp_output else None
+        )
+
         for step_idx in range(steps):
             step_lr = self._neural_lr_for_step(step_idx)
 
             if self.update_scheme == "synchronous":
-                self.update_predictions()
+                self.vfs[1] = vf1_cached
+                for l in range(1, self.num_connections):
+                    self.vfs[l + 1] = self.forward_layers[l](self.xs[l])
+                for l in range(self.num_connections - 1):
+                    self.vbs[l] = self.backward_layers[l](self.xs[l + 1])
+                self.vbs[-2] = (
+                    vb_last_cached
+                    if vb_last_cached is not None
+                    else self.backward_layers[-1](self.xs[-1])
+                )
                 for l in free_layers:
                     vb = None if l == self.num_layers - 1 else self.vbs[l]
-                    self._update_single_layer(l, step_lr, vf=self.vfs[l], vb=vb)
+                    self._update_single_layer(
+                        l, step_lr, vf=self.vfs[l], vb=vb, clamp_output=clamp_output
+                    )
             else:
                 # Sequential (Gauss-Seidel) layer update matching official PDM.
                 for l in free_layers:
-                    vf = self.forward_layers[l - 1](self.xs[l - 1])
+                    vf = vf1_cached if l == 1 else self.forward_layers[l - 1](self.xs[l - 1])
                     self.vfs[l] = vf
                     if l == self.num_layers - 1:
                         vb = None
+                    elif l == self.num_layers - 2 and vb_last_cached is not None:
+                        vb = vb_last_cached
+                        self.vbs[l] = vb
                     else:
                         vb = self.backward_layers[l](self.xs[l + 1])
                         self.vbs[l] = vb
-                    self._update_single_layer(l, step_lr, vf=vf, vb=vb)
+                    self._update_single_layer(
+                        l, step_lr, vf=vf, vb=vb, clamp_output=clamp_output
+                    )
 
         # Ensure vfs/vbs reflect the final relaxed xs before energy evaluation or weight updates.
         self.update_predictions()
@@ -699,6 +737,10 @@ class ThreeQNetwork(nn.Module):
             self.last_clamped_hidden_energy = float(e_info["hidden"])
 
         self.update_weights(reg_fn=reg_fn, lr_ff=lr_ff, lr_fb=lr_fb, reg_lr=reg_lr)
+
+        if self.dynamics_fn is not None and hasattr(self.dynamics_fn, "update_stats"):
+            self.dynamics_fn.update_stats(self.xs)
+
         return relaxed_energy
 
     @torch.no_grad()
